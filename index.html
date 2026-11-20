@@ -400,6 +400,8 @@ html.touch #dv::before{content:'';position:absolute;left:50%;top:50%;width:4px;h
 .modal label{font-size:12.5px;font-weight:600;color:var(--ink2);display:block;margin-bottom:6px;}
 .modal input{width:100%;border:1.5px solid var(--ln2);border-radius:var(--r);padding:10px 14px;font-size:13.5px;font-family:monospace;color:var(--ink);background:var(--bg);outline:none;transition:border-color var(--tr);margin-bottom:16px;}
 .modal input:focus{border-color:var(--blm);}
+.modal label.ftier{display:flex;align-items:center;gap:9px;margin:-4px 0 18px;padding:4px 0;font-size:13.5px;font-weight:600;color:var(--ink);cursor:pointer;user-select:none;-webkit-tap-highlight-color:transparent;}
+.modal label.ftier input{width:18px;height:18px;min-width:18px;margin:0;padding:0;border:none;accent-color:var(--bl);cursor:pointer;}
 .macts{display:flex;gap:10px;justify-content:flex-end;}
 .mbtn{padding:10px 22px;border-radius:var(--r);border:none;font-size:14px;font-weight:600;cursor:pointer;font-family:inherit;transition:all var(--tr);}
 .mbtn.ok{background:var(--bl);color:#fff;}@media(hover:hover) and (pointer:fine){.mbtn.ok:hover{background:#1e40af;}}
@@ -947,8 +949,9 @@ html.touch #voP.mini .vo-ic{width:34px;height:34px;}
       키는 브라우저 로컬 스토리지에만 저장됩니다.<br>
       발급: <a href="https://aistudio.google.com/apikey" target="_blank">aistudio.google.com/apikey</a>
     </p>
-    <label>API Key (Gemini 2.5 Flash)</label>
+    <label>API Key</label>
     <input type="password" id="apiInp" placeholder="AIza..." autocomplete="off"/>
+    <label class="ftier" title="무료 키라면 체크하세요. 고전어 분석에서 무료 티어의 분당·하루 요청 한도에 맞춰 요청 간격을 두고, 재요청을 줄이고, 긴 원문은 보내기 전에 확인합니다."><input type="checkbox" id="apiFree"/><span>Gemini API Key 무료 티어</span></label>
     <div class="macts">
       <button class="mbtn sk" onclick="skipM()">나중에</button>
       <button class="mbtn ok" onclick="saveKey()">저장하고 시작</button>
@@ -1494,6 +1497,7 @@ const ERASER_R  = 9;                     // 지우개 반경 (PDF 기준)
 // ── 앱 상태 ──
 const G = {
   key:  localStorage.getItem('gk') || '',
+  free: localStorage.getItem('gfree') === '1',   // API 키가 무료 티어인지 (키 설정 창에서 체크)
   model: localStorage.getItem('gmodel') || MODEL_DEFAULT,
   webSearch: false,   // 웹 검색 on/off
   pdf:  null, pg: 1, tot: 0, zm: 1.2,
@@ -1547,6 +1551,7 @@ let popupJustClosed = false;
 
   if (G.key) { closeM(); setDot(true); }
   document.getElementById('apiInp').value = G.key;
+  document.getElementById('apiFree').checked = G.free;
   // 모델 드롭다운 초기값
   fillModelSel();
   loadModels();
@@ -1670,8 +1675,9 @@ async function geminiFetch(body, onStatus) {
       { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: payload });
     if (r.ok) return r;
     last = r;
-    let msg = '';
-    try { const t = await r.clone().text(); msg = (JSON.parse(t).error || {}).message || t; } catch (_) {}
+    let msg = '', raw = '';
+    try { raw = await r.clone().text(); msg = (JSON.parse(raw).error || {}).message || raw; } catch (_) {}
+    if (r.status === 429 && G.free && typeof CL !== 'undefined' && CL.learnQuota) CL.learnQuota(G.model, raw);   // 무료 티어: 그 모델의 실제 분당 한도 기억
     const now = Date.now();
     let why = '', keep = false;
     if (isModelGone(r.status, msg) || isModelDenied(r.status, msg)) {
@@ -1725,9 +1731,11 @@ function saveKey() {
     G.busyUntil = {};
   }
   G.key = k; localStorage.setItem('gk', k);
+  G.free = document.getElementById('apiFree').checked;
+  localStorage.setItem('gfree', G.free ? '1' : '0');
   closeM(); setDot(true);
 }
-function skipM()  { closeM(); }
+function skipM()  { document.getElementById('apiFree').checked = G.free; closeM(); }
 function closeM() { document.getElementById('apiM').style.display = 'none'; }
 function setDot(ok) { document.getElementById('stD').className = 'dot' + (ok ? ' on' : ' err'); }
 
@@ -5912,35 +5920,126 @@ const CL = (() => {
 
   /* ───────── 4. Gemini 호출 ───────── */
   const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+  /* 모델별 설정
+     [항상 — 잘림 방지]
+     · 답변 한도: 모델마다 Google에 그 모델의 최대치(outputTokenLimit)를 물어 씀 — 이 조회는 생성 요청 한도에 들지 않음
+     · 생각 설정: 모델 계열에 맞게 (생각에 쓴 토큰도 답변 한도에서 빠지므로 상한을 둠)
+     · 답이 잘리면(MAX_TOKENS) 같은 요청을 되풀이하지 않고 원문을 나눠 다시 보냄 (긴 원문은 미리 나눔)
+     · 하루 한도를 다 쓰면 기다리지 않고 바로 알림
+     [API 키 창에서 'Gemini API Key 무료 티어'에 체크했을 때만 — 요청 아끼기]
+     · 분당 요청 수: 처음엔 보수적으로 간격을 두고, 429 오류에 Google이 실어 보내는 그 모델의 실제 한도(quotaValue)를 배워 맞춤
+     · 형식 오류 재요청 2회 → 1회, 구간 사이 쉬기, 4구간 이상이면 미리 확인 */
+  const FT = (() => {
+    const load = k => { try { return JSON.parse(localStorage.getItem(k) || '{}') || {}; } catch (_) { return {}; } };
+    const save = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch (_) {} };
+    const outLim = load('ftOut'), rpm = load('ftRpm'), last = {};
+    // 그 모델의 답변 한도 최대치
+    async function out(m) {
+      if (outLim[m]) return outLim[m];
+      try {
+        const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${m}?key=${G.key}`);
+        if (r.ok) {
+          const d = await r.json();
+          if (d.outputTokenLimit > 0) { outLim[m] = d.outputTokenLimit; save('ftOut', outLim); return outLim[m]; }
+        }
+      } catch (_) {}
+      return 65536;
+    }
+    const knownOut = m => outLim[m] || 65536;
+    // 모델 계열별 생각 설정
+    function think(m) {
+      if (/flash-lite/.test(m)) return null;                              // Lite는 기본이 생각 없음·최소
+      if (/gemini-2\.5-flash/.test(m)) return { thinkingBudget: 4096 };    // 2.5 Flash: 기본은 상한 없이 늘어남 → 4,096으로 묶음
+      if (/gemini-2\.5-pro/.test(m)) return { thinkingBudget: 8192 };      // 2.5 Pro는 생각을 끌 수 없음 → 상한만
+      if (/gemini-([3-9]|\d\d)/.test(m)) return { thinkingLevel: 'low' };
+      return null;
+    }
+    // 분당 요청 수 (모를 때의 출발값 — 429를 받으면 실제 값으로 바뀜)
+    const rpmOf = m => rpm[m] || (/lite/.test(m) ? 15 : /pro/.test(m) ? 5 : 10);
+    async function pace(m, say) {
+      const gap = Math.ceil(60000 / rpmOf(m)) + 300;
+      const wait = (last[m] || 0) + gap - Date.now();
+      if (wait > 1500 && say) say(`무료 티어 분당 한도에 맞춰 ${Math.ceil(wait / 1000)}초 뒤 보냅니다`);
+      if (wait > 0) await sleep(wait);
+      last[m] = Date.now();
+    }
+    // 429 본문(QuotaFailure)에서 그 모델의 분당 요청 한도를 읽어 기억
+    function learn(m, raw) {
+      let err; try { err = JSON.parse(raw).error; } catch (_) { return; }
+      for (const det of (err && err.details) || []) for (const v of det.violations || []) {
+        const id = v.quotaId || '', val = +v.quotaValue;
+        if (val > 0 && /PerMinute/i.test(id) && /Request/i.test(id)) {
+          const model = (v.quotaDimensions && v.quotaDimensions.model) || m;
+          rpm[model] = val; save('ftRpm', rpm);
+        }
+      }
+    }
+    const isDaily = raw => /PerDay|per day/i.test(raw || '');
+    function retryWait(raw) {
+      const m = /"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/.exec(raw || '');
+      return m ? Math.min(60, Math.ceil(+m[1]) + 1) * 1000 : 0;
+    }
+    return { out, knownOut, think, pace, learn, isDaily, retryWait };
+  })();
+  const capOut = {};                 // 알려 준 최대치를 실제로는 받지 않는 모델 → 16,384로
+  const noThinkCL = {};              // 생각 설정을 받지 않는 모델
   async function gem(sys, user, onStatus) {
-    const body = {
-      contents: [{ role: 'user', parts: [{ text: user }] }],
-      systemInstruction: { parts: [{ text: sys }] },
-      generationConfig: { temperature: 0.1, topP: 0.8, maxOutputTokens: 16384, responseMimeType: 'application/json' },
-    };
-    const waits = [5000, 10000, 20000];
-    for (let i = 0; ; i++) {
+    const waits = [10000, 20000, 30000];
+    let fixes = 0;
+    for (let i = 0; ;) {
+      const m0 = G.model, tc = noThinkCL[m0] ? null : FT.think(m0);
+      const lim = capOut[m0] ? 16384 : await FT.out(m0);
+      const body = {
+        contents: [{ role: 'user', parts: [{ text: user }] }],
+        systemInstruction: { parts: [{ text: sys }] },
+        generationConfig: Object.assign(
+          { temperature: 0.1, topP: 0.8, maxOutputTokens: lim, responseMimeType: 'application/json' },
+          tc ? { thinkingConfig: tc } : {}),
+      };
+      if (G.free) await FT.pace(m0, onStatus);                     // 무료 티어: 그 모델의 분당 한도에 맞춰 간격
       const r = await geminiFetch(body, onStatus);
       if (r.ok) {
         const d = await r.json();
         const c = d.candidates && d.candidates[0];
-        if (!c) throw new Error('응답이 비어 있습니다.');
+        if (!c) {
+          const why = d.promptFeedback && d.promptFeedback.blockReason;
+          throw new Error(why ? `요청이 차단되었습니다 (${why})` : '응답이 비어 있습니다.');
+        }
         if (c.finishReason === 'SAFETY') throw new Error('안전 필터에 의해 차단된 응답입니다.');
         const t = (c.content && c.content.parts || []).filter(p => !p.thought).map(p => p.text || '').join('');
+        if (c.finishReason === 'MAX_TOKENS') {
+          const e = new Error('답변이 길이 한도에 걸려 잘렸습니다.'); e.truncated = true; throw e;
+        }
         if (!t) throw new Error('응답에 내용이 없습니다.');
         return t;
       }
       const raw = await r.text().catch(() => '');
-      if (r.status === 429 && i < waits.length) {
-        onStatus(`API 할당량 초과 — ${waits[i] / 1000}초 뒤 다시 시도합니다 (${i + 1}/${waits.length})`);
-        await sleep(waits[i]); continue;
-      }
       let msg = ''; try { msg = JSON.parse(raw).error.message; } catch (_) { msg = raw.slice(0, 200); }
+      // 그 모델이 받지 않는 설정이면 빼고 다시 (geminiFetch가 도중에 모델을 바꿨을 수 있어 G.model 기준으로 다시 짬)
+      if (r.status === 400 && fixes < 3) {
+        if (/think/i.test(msg)) { if (G.model === m0) noThinkCL[m0] = 1; fixes++; continue; }
+        if (/max(imum)?.?output|maxOutputTokens|max_output_tokens/i.test(msg) && !capOut[G.model]) { capOut[G.model] = 1; fixes++; continue; }
+      }
+      if (r.status === 429) {
+        if (G.free) FT.learn(G.model, raw);
+        if (FT.isDaily(raw)) {
+          const e = new Error(`${modelLabel(G.model)}의 오늘 무료 사용량을 다 썼습니다. 내일(태평양 시간 자정 이후) 다시 하거나 다른 모델을 골라 주세요.`);
+          e.status = 429; e.daily = true; throw e;
+        }
+        if (i < waits.length) {
+          const w = FT.retryWait(raw) || waits[i];
+          onStatus(`분당 사용 한도에 걸렸습니다 — ${Math.round(w / 1000)}초 기다렸다 다시 보냅니다 (${i + 1}/${waits.length})`);
+          await sleep(w); i++; continue;
+        }
+      }
       const e = new Error(msg || `HTTP ${r.status}`); e.status = r.status; throw e;
     }
   }
+  // 형식 오류일 때만 다시 요청 — 처음 방식대로 2회, 무료 티어는 하루 요청 수를 아끼려고 1회
   async function gemJSON(sys, user, onStatus, validate) {
-    for (let a = 0; a <= 2; a++) {
+    const tries = G.free ? 1 : 2;
+    for (let a = 0; a <= tries; a++) {
       try {
         const txt = await gem(a ? sys + RETRY : sys, user, onStatus);
         const j = CLU.safeParseJson(txt);
@@ -5949,13 +6048,93 @@ const CL = (() => {
         if (bad) throw new Error(bad);
         return j;
       } catch (e) {
+        if (e.truncated) throw e;                                    // 잘림은 되풀이해도 또 잘림 → 나눠서 다시
         if (e.status && ![500, 503].includes(e.status)) throw e;     // 키·할당량 오류는 바로 알림
-        if (a === 2) throw e;
-        onStatus(`결과 형식이 맞지 않아 다시 요청합니다 (${a + 1}/2)`);
+        if (a === tries) throw e;
+        onStatus(`결과 형식이 맞지 않아 다시 요청합니다 (${a + 1}/${tries})`);
         await sleep(800);
       }
     }
   }
+  /* ───────── 4-1. 긴 원문 나누기 ─────────
+     한 번에 보내는 분량: 2.5 Flash에서 한 요청이 1분 안팎에 끝나고 답이 한도에 넉넉히 들어가는 정도.
+     끊는 자리는 구두점 > (한문) 문말 허사 뒤·현토 뒤 > 문두 허사 앞 > 낱말 사이 순으로 고름. */
+  const LIMIT = { lzh: 110, ind: 40, bo: 60 };     // 이보다 길면 나눔 (한자 수 · 낱말 수 · 티베트 음절 수)
+  const PIECE = { lzh: 80, ind: 30, bo: 45 };      // 나눌 때 한 구간의 목표 분량
+  const LZH_END = /[也矣焉耳哉乎歟耶]/, LZH_HEAD = /[若又凡問答]/;   // 故는 앞 절을 닫는 경우가 많아(以…故) 문두로 보지 않음
+  const BO_SEP = /[་།༎༔\s\/]/;
+  const unitKind = lang => isLzh(lang) ? 'lzh' : lang === 'bo' ? 'bo' : 'ind';
+  function unitAt(s, i, kind) {
+    const ch = s[i], pv = i ? s[i - 1] : ' ';
+    if (kind === 'lzh') return R.han.test(ch) ? 1 : 0;
+    if (kind === 'bo') return !BO_SEP.test(ch) && BO_SEP.test(pv) ? 1 : 0;
+    return !/\s/.test(ch) && /\s/.test(pv) ? 1 : 0;
+  }
+  // s[i] 바로 뒤에서 끊을 때의 점수 (-1: 끊지 않음)
+  function cutScore(s, i, kind) {
+    const ch = s[i], nx = s[i + 1] || '';
+    if (/[」』）)》〉\]]/.test(nx)) return -1;                      // 닫는 괄호는 앞 구간에 붙임
+    if (kind === 'lzh') {
+      if (/[。！？；!?;]/.test(ch)) return 4;
+      if (/[，、：,:」』）)》〉]/.test(ch)) return 3;
+      const tieN = R.hangul.test(nx) || R.kana.test(nx), tieC = R.hangul.test(ch) || R.kana.test(ch);
+      if (tieN) return -1;                                          // 한자와 그 토씨(현토·送り仮名) 사이는 끊지 않음
+      if (tieC && R.han.test(nx)) return 2;                         // 토씨 뒤
+      if (/\s/.test(ch)) return 2;
+      if (R.han.test(ch) && R.han.test(nx)) {
+        if (LZH_END.test(ch) || (ch === '故' && s[i - 1] === '以' && s[i - 2] === '何')) return 2;   // 문말 허사 뒤 · '何以故' 뒤
+        return LZH_HEAD.test(nx) ? 1 : 0;
+      }
+      return 0;
+    }
+    if (kind === 'bo') {
+      if (/[།༎\/]/.test(ch) && !/[།༎\/]/.test(nx)) return 4;
+      if (/[\s་]/.test(ch)) return 1;
+      return -1;
+    }
+    if (/[।॥|]/.test(ch)) return 4;
+    if (/[.;?!]/.test(ch) && /\s/.test(nx)) return 3;
+    if (/,/.test(ch) && /\s/.test(nx)) return 2;
+    if (/\s/.test(ch)) return 1;
+    return -1;                                                      // 낱말 한가운데는 끊지 않음
+  }
+  function splitText(text, lang, limit, piece) {
+    const kind = unitKind(lang);
+    // 답변 한도가 작은 모델이면 더 잘게 (65,536 기준)
+    const o = FT.knownOut(G.model), k = o >= 60000 ? 1 : o >= 30000 ? 0.75 : 0.5;
+    limit = limit || Math.round(LIMIT[kind] * k); piece = piece || Math.round(PIECE[kind] * k);
+    const s = Array.from(String(text || '').trim());
+    const cum = []; let u = 0;
+    for (let i = 0; i < s.length; i++) { u += unitAt(s, i, kind); cum.push(u); }
+    if (u <= limit) return [s.join('')];
+    const out = []; let st = 0, base = 0;
+    while (u - base > limit) {
+      const rem = u - base, tg = base + (rem < piece * 2 ? Math.round(rem / 2) : piece);
+      const span = Math.max(2, Math.round(piece * 0.4)), w = piece * 0.25;
+      let best = -1, bv = -1e9;
+      for (let i = st; i < s.length - 1; i++) {                     // 1) 목표 지점 근처에서 가장 좋은 자리
+        if (cum[i] < tg - span) continue; if (cum[i] > tg + span) break;
+        const sc = cutScore(s, i, kind); if (sc < 0) continue;
+        const v = sc * w - Math.abs(cum[i] - tg);
+        if (v > bv) { bv = v; best = i; }
+      }
+      if (best < 0) {                                               // 2) 근처에 없으면 끊을 수 있는 가장 가까운 자리
+        let bd = 1e9;
+        for (let i = st; i < s.length - 1; i++) {
+          if (cutScore(s, i, kind) < 0) continue;
+          const d = Math.abs(cum[i] - tg); if (d < bd) { bd = d; best = i; }
+        }
+      }
+      if (best < 0) { best = st; while (best < s.length - 1 && cum[best] < tg) best++; }   // 3) 그래도 없으면 목표 지점에서
+      if (best >= s.length - 1) break;
+      out.push(s.slice(st, best + 1).join('').trim());
+      st = best + 1; base = cum[best];
+    }
+    out.push(s.slice(st).join('').trim());
+    return out.filter(Boolean);
+  }
+  const head = (t, n) => Array.from(t).slice(0, n).join('');
+  const tail = (t, n) => Array.from(t).slice(-n).join('');
   function validate(j) {
     if (!j.segmentation || !Array.isArray(j.segmentation.tokens)) return '낱말 분석(tokens)이 빠졌습니다.';
     if (!j.parsing) return '구문 분석(parsing)이 빠졌습니다.';
@@ -6021,50 +6200,156 @@ const CL = (() => {
   }
 
   /* ───────── 5. 분석 실행 ───────── */
-  async function analyze(text, lang, opt) {
-    const onStatus = opt.onStatus || (() => {});
-    const ctx = opt.context ? `\n\n[문맥 참고 — 분석 대상 아님. 이 문장이 실린 자료: ${opt.context}]` : '';
+  // 한 구간 분석 (1차 분석 + 정밀 모드면 검증)
+  async function analyzeOne(text, lang, opt, ctx) {
+    const onStatus = opt.onStatus, tag = opt.tag || '';
     if (isLzh(lang)) {
       const input = normalizeLzh(text);
       const hints = glossaryHints(matchGlossary(input, TERMS));
       let user = fill(CL_DATA.USER_LZH, { INPUT: input, HINTS: hints });
       if (lang === 'lzh-ja') user += '\n\n참고: 입력은 일본식 훈독 표기(送り仮名·返り点 등 가나)가 섞인 한문일 수 있다. 가나는 surface에서 빼고 hyeonto 필드에 기록하라.';
       user += ctx;
-      onStatus(opt.precise ? '1단계: 분절·구문 분석과 번역 중…' : '분절·구문 분석과 번역 중…');
-      let res;
-      try {
-        res = await gemJSON(CL_DATA.SYS_LZH, user, onStatus, validate);
-      } catch (e) {
-        if (e.status === 400 || e.status === 403 || /api.?key/i.test(e.message)) throw e;
-        const fb = localFallback(input); fb._error = e.message; return fb;
-      }
+      onStatus(tag + (opt.precise ? '1단계: 분절·구문 분석과 번역 중…' : '분절·구문 분석과 번역 중…'));
+      let res = await gemJSON(CL_DATA.SYS_LZH, user, onStatus, validate);
       if (opt.precise) {
-        onStatus('2단계: 자기 검증(누락·오역·성분 충돌 점검) 중…');
+        onStatus(tag + '2단계: 자기 검증(누락·오역·성분 충돌 점검) 중…');
         try {
-          const ver = await gemJSON(SYS_VERIFY_LZH, fill(CL_DATA.VERIFY_LZH, { INPUT: input, JSON: JSON.stringify(res, null, 2) }), onStatus, null);
+          const ver = await gemJSON(SYS_VERIFY_LZH, fill(CL_DATA.VERIFY_LZH, { INPUT: input, JSON: JSON.stringify(res) }), onStatus, null);
           res = merge(res, ver);
-        } catch (e) { res._verify_error = e.message; }
+        } catch (e) { res._verify_error = e.truncated ? '검증 답변이 길이 한도에 걸렸습니다' : e.message; }
       }
       res.input_text = res.input_text || input;
-      return sanitize(res, true);
+      return res;
     }
     // 팔리어·산스크리트어·티베트어
-    const name = langName(lang);
+    const name = langName(lang), src = String(text).trim();
     const translit = opt.translit === 'wylie' ? '\n(입력은 와일리 전사로 된 티베트어다.)\n'
                    : opt.translit === 'iast' ? '\n(입력은 IAST 로마자 전사다.)\n' : '\n';
-    const user = fill(USER_IND, { LANGNAME: name, INPUT: String(text).trim(), TRANSLIT: translit }) + ctx;
-    onStatus(opt.precise ? '1단계: 연성 해체·형태 분석과 번역 중…' : '연성 해체·형태 분석과 번역 중…');
+    const user = fill(USER_IND, { LANGNAME: name, INPUT: src, TRANSLIT: translit }) + ctx;
+    onStatus(tag + (opt.precise ? '1단계: 연성 해체·형태 분석과 번역 중…' : '연성 해체·형태 분석과 번역 중…'));
     let res = await gemJSON(SYS_IND, user, onStatus, validate);
     if (opt.precise) {
-      onStatus('2단계: 문법·대응어 검증 중…');
+      onStatus(tag + '2단계: 문법·대응어 검증 중…');
       try {
-        const ver = await gemJSON(SYS_VERIFY_IND, fill(VERIFY_IND, { LANGNAME: name, INPUT: String(text).trim(), JSON: JSON.stringify(res, null, 2) }), onStatus, null);
+        const ver = await gemJSON(SYS_VERIFY_IND, fill(VERIFY_IND, { LANGNAME: name, INPUT: src, JSON: JSON.stringify(res) }), onStatus, null);
         res = merge(res, ver);
-      } catch (e) { res._verify_error = e.message; }
+      } catch (e) { res._verify_error = e.truncated ? '검증 답변이 길이 한도에 걸렸습니다' : e.message; }
     }
-    res.input_text = res.input_text || String(text).trim();
-    return sanitize(res, false);
+    res.input_text = res.input_text || src;
+    return res;
   }
+  // 답이 잘리면 그 구간을 반으로 나눠 다시 (두 번까지)
+  async function analyzePiece(text, lang, opt, ctx, depth) {
+    try { return [await analyzeOne(text, lang, opt, ctx)]; }
+    catch (e) {
+      if (!e.truncated || depth >= 2) throw e;
+      const kind = unitKind(lang);
+      const n = Array.from(text).reduce((a, _, i, s) => a + unitAt(s, i, kind), 0);
+      const half = Math.ceil(n / 2);
+      const parts = half >= 4 ? splitText(text, lang, half, half) : [text];
+      if (parts.length < 2) throw e;
+      opt.onStatus(`${opt.tag || ''}답변이 길어 잘렸습니다 — 이 구간을 ${parts.length}개로 더 나눠 다시 보냅니다`);
+      const out = [];
+      for (const p of parts) out.push(...await analyzePiece(p, lang, opt, ctx, depth + 1));
+      return out;
+    }
+  }
+  const keyError = e => e.status === 400 || e.status === 403 || /api.?key/i.test(e.message || '');
+
+  // 나눠 분석한 결과를 한 장으로 합침
+  function combine(rs, src, lzh, fails) {
+    const n = rs.length;
+    const cat = f => rs.flatMap(r => arr(f(r)));
+    const uniq = a => { const seen = new Set(); return a.filter(x => { const k = T(x); if (seen.has(k)) return false; seen.add(k); return true; }); };
+    const P = r => r.parsing || {}, C = r => (r.parsing && r.parsing.components) || {}, V = r => r.verification || {};
+    const lab = f => rs.map((r, i) => { const v = T(f(r)); return v ? `(${i + 1}) ${v}` : ''; }).filter(Boolean).join(' ');
+    const join = f => rs.map(r => T(f(r))).filter(Boolean).join(' ');
+    const comp = {};
+    for (const k of ['condition', 'subject', 'predicate']) comp[k] = lab(r => C(r)[k]);
+    for (const k of ['adverbial', 'object', 'complement', 'omitted_elements', 'ambiguity']) comp[k] = cat(r => C(r)[k]);
+    const restored = rs.some(r => r.input_text_restored && r.input_text_restored !== r.input_text);
+    const langs = rs.map(r => r.language).filter(Boolean);
+    const notes = uniq(langs.map(l => l.note).filter(Boolean));
+    const revised = rs.some(r => V(r).revised_literal_translation || V(r).revised_idiomatic_translation);
+    const verr = rs.map((r, i) => r._verify_error ? `${i + 1}구간: ${r._verify_error}` : '').filter(Boolean).join(' / ');
+    const out = {
+      input_text: src,
+      language: langs.length ? Object.assign({}, langs[0], { note: notes.join(' ') }) : undefined,
+      segmentation: { clauses: cat(r => r.segmentation && r.segmentation.clauses), tokens: rs.flatMap(r => (r.segmentation && r.segmentation.tokens) || []) },
+      parsing: {
+        sentence_type: lab(r => P(r).sentence_type),
+        components: comp,
+        literal_translation: join(r => P(r).literal_translation),
+        idiomatic_translation: join(r => P(r).idiomatic_translation),
+        grammar_points: uniq(cat(r => P(r).grammar_points)),
+        buddhist_notes: uniq(cat(r => P(r).buddhist_notes)),
+        parallels: uniq(cat(r => P(r).parallels)),
+        other_notes: uniq(cat(r => P(r).other_notes)),
+      },
+      alignment: rs.flatMap(r => r.alignment || []),
+      verification: {
+        issues_found: cat(r => V(r).issues_found),
+        revised_literal_translation: revised ? join(r => P(r).literal_translation) : '',
+        revised_idiomatic_translation: '',
+        final_notes: [`원문이 길어 ${n}개 구간으로 나눠 분석한 뒤 합쳤습니다. 구간 경계에 걸친 문장 구조는 한 번 더 확인해 주세요.`, ...cat(r => V(r).final_notes)],
+      },
+      _chunks: n,
+    };
+    if (restored) out.input_text_restored = rs.map(r => r.input_text_restored || r.input_text).join(lzh ? '' : ' ');
+    if (verr) out._verify_error = verr;
+    if (fails.length) out._chunk_fail = fails.map(f => `「${head(f.text, 12)}…」(${f.msg})`).join(', ');
+    return out;
+  }
+  // 실패한 구간 자리 채움 (한문은 내장 사전 축자역, 그 밖은 빈 칸)
+  function failedPiece(text, lang, msg) {
+    if (isLzh(lang)) {
+      const fb = localFallback(normalizeLzh(text));
+      fb.parsing.literal_translation = '〔이 구간 API 분석 실패 — 사전 축자역〕 ' + fb.parsing.literal_translation.replace(/^\[로컬 축자역 보조\] /, '');
+      fb.parsing.idiomatic_translation = '〔이 구간 API 분석 실패〕';
+      fb.parsing.sentence_type = '';
+      fb.verification = { issues_found: [], final_notes: [] };
+      return fb;
+    }
+    return { input_text: text, segmentation: { clauses: [], tokens: [] },
+      parsing: { sentence_type: '', components: {}, literal_translation: `〔이 구간 분석 실패: ${msg}〕`, idiomatic_translation: '' },
+      alignment: [], verification: { issues_found: [], final_notes: [] } };
+  }
+
+  async function analyze(text, lang, opt) {
+    const onStatus = opt.onStatus || (() => {});
+    const lzh = isLzh(lang);
+    await FT.out(G.model);                                          // 이 모델의 답변 한도를 먼저 알아 둠 (나눌 분량 결정)
+    const docCtx = opt.context ? `\n\n[문맥 참고 — 분석 대상 아님. 이 문장이 실린 자료: ${opt.context}]` : '';
+    const src = lzh ? normalizeLzh(text) : String(text).trim();
+    const pieces = splitText(src, lang), n = pieces.length;
+    const results = [], fails = [];
+    for (let i = 0; i < n; i++) {
+      const tag = n > 1 ? `[${i + 1}/${n} 구간] ` : '';
+      const near = n > 1 ? `\n\n[앞뒤 문맥 — 분석 대상 아님. 긴 원문을 나눈 ${i + 1}/${n}번째 구간이다. 이 구간만 분석하라.` +
+        (i ? ` 앞 구간 끝: …${tail(pieces[i - 1], 40)}` : '') + (i < n - 1 ? ` 뒤 구간 처음: ${head(pieces[i + 1], 40)}…` : '') + ']' : '';
+      if (i && G.free) await sleep(1000);                           // 무료 티어: 분당 한도를 고려해 조금 쉬었다 보냄
+      try {
+        results.push(...await analyzePiece(pieces[i], lang, Object.assign({}, opt, { onStatus, tag }), docCtx + near, 0));
+      } catch (e) {
+        const msg = e.truncated ? '답변 길이 한도' : (e.message || '알 수 없는 오류');
+        if (!results.length && (keyError(e) || e.daily || !lzh) && i === 0) throw e;   // 첫 구간부터 막히면 이전처럼 바로 알림
+        fails.push({ text: pieces[i], msg });
+        results.push(failedPiece(pieces[i], lang, msg));
+        if (keyError(e) || e.daily) {                               // 키 오류·하루 한도면 남은 구간은 보내지 않음
+          for (let k = i + 1; k < n; k++) { fails.push({ text: pieces[k], msg }); results.push(failedPiece(pieces[k], lang, msg)); }
+          break;
+        }
+      }
+    }
+    if (fails.length === n) {                                       // 전부 실패
+      if (!lzh) { const e = new Error(fails[0].msg); throw e; }
+      const fb = localFallback(src); fb._error = fails[0].msg; return sanitize(fb, true);
+    }
+    const res = results.length === 1 ? results[0] : combine(results, src, lzh, fails);
+    if (G.free) res._free = true;
+    return sanitize(res, lzh);
+  }
+
 
   /* ───────── 6. 결과 저장소 · 캐시 ───────── */
   const store = {};            // id → { text, lang, precise, pg, res, translit }
@@ -6120,8 +6405,9 @@ const CL = (() => {
     const fixes = arr(ver.issues_found).length;
     const src = res.input_text_restored || res.input_text || s.text;
     return `<div class="anc" data-id="${id}">
-      <div class="anc-h"><span class="anc-l">${E(langTag(s.lang))}</span><span class="anc-m">${E(langName(s.lang))} · ${s.precise ? '정밀 분석' : '빠른 분석'}${s.pg ? ` · ${s.pg}쪽` : ''}${res._cached ? ' · 저장된 결과' : ''}</span></div>
+      <div class="anc-h"><span class="anc-l">${E(langTag(s.lang))}</span><span class="anc-m">${E(langName(s.lang))} · ${s.precise ? '정밀 분석' : '빠른 분석'}${s.pg ? ` · ${s.pg}쪽` : ''}${res._free ? ' · 무료 티어' : ''}${res._chunks ? ` · ${res._chunks}구간` : ''}${res._cached ? ' · 저장된 결과' : ''}</span></div>
       ${res._is_fallback ? `<div class="anc-warn">API 분석에 실패해 내장 사전만으로 기초 분석했습니다.${res._error ? ' (' + E(res._error) + ')' : ''}</div>` : ''}
+      ${res._chunk_fail ? `<div class="anc-warn">일부 구간은 분석하지 못했습니다: ${E(res._chunk_fail)} — 그 구간만 드래그해 다시 분석해 보세요.</div>` : ''}
       ${res.language && res.language.note ? `<div class="anc-warn">${E(res.language.note)}</div>` : ''}
       <div class="anc-src${lzh ? ' hz' : ''}">${E(src)}</div>
       <div class="anc-ig">${chips(res, lzh)}</div>
@@ -6252,6 +6538,12 @@ const CL = (() => {
       store[id] = { text, lang, precise, pg: opt.pg, res: { ...cached, _cached: true }, translit: opt.translit };
       showCard(id); pushHist(id); return;
     }
+    // (무료 티어) 여러 구간으로 나뉠 만큼 길면 요청 수·시간을 알리고 확인 — 하루 요청 수에 한도가 있음
+    if (G.free) await FT.out(G.model);
+    const nPieces = G.free ? splitText(isLzh(lang) ? normalizeLzh(text) : text, lang).length : 1;
+    if (nPieces > 3 && !confirm(`원문이 길어 ${nPieces}개 구간으로 나눠 분석합니다.\n` +
+        `API 요청이 약 ${nPieces * (precise ? 2 : 1)}회 쓰이고 몇 분 걸릴 수 있습니다.\n` +
+        `분석하는 동안 화면을 끄거나 다른 앱으로 넘기면 요청이 끊길 수 있습니다.\n\n계속할까요?`)) return;
     G.busy = true; document.getElementById('sb').disabled = true;
     const setStatus = progress(lang);
     const doc = (G.fn || '').replace(/\.pdf$/i, '');
@@ -6259,12 +6551,13 @@ const CL = (() => {
       const res = await analyze(text, lang, { precise, onStatus: setStatus, translit: opt.translit, context: doc ? `『${doc}』${opt.pg ? ' ' + opt.pg + '쪽' : ''}` : '' });
       document.getElementById('clProg')?.remove();
       store[id] = { text, lang, precise, pg: opt.pg, res, translit: opt.translit };
-      if (!res._is_fallback) cachePut(key, res);
+      if (!res._is_fallback && !res._chunk_fail) cachePut(key, res);
       showCard(id); pushHist(id); noteUnread();
     } catch (e) {
       document.getElementById('clProg')?.remove();
       const m = (e.message || '').toLowerCase();
-      if (m.includes('quota') || m.includes('resource_exhausted') || e.status === 429) addWrn('⚡ <strong>API 사용량 초과</strong><br>잠시 후 다시 시도하거나 모델을 Flash Lite로 바꿔 보세요.');
+      if (e.daily) addWrn('⚡ <strong>오늘 무료 사용량을 다 썼습니다</strong><br>' + E(e.message));
+      else if (m.includes('quota') || m.includes('resource_exhausted') || e.status === 429) addWrn('⚡ <strong>API 사용량 초과</strong><br>잠시 후 다시 시도하거나 모델을 Flash Lite로 바꿔 보세요.');
       else if (e.status === 403 || m.includes('api key') || m.includes('api_key')) { addErr('🔑 API 키 오류: 키 설정을 확인해 주세요.'); setDot(false); }
       else addErr('⚠️ 고전어 분석 실패: ' + (e.message || '알 수 없는 오류'));
     } finally {
@@ -6346,6 +6639,7 @@ ${css}</style></head><body><div class="wrap"><h1>${E(langName(s.lang))} 구조 �
     viewRerun: () => viewId && rerun(viewId, true),
     viewDownload: k => viewId && download(viewId, k),
     _analyze: analyze, _store: store,
+    learnQuota: (m, raw) => FT.learn(m, raw),
   };
 })();
 
