@@ -1,5 +1,5 @@
 {
-  "checked": "2026-11-09",
+  "checked": "2026-12-21",
   "default": "gemini-3.8-flash",
   "models": [
     {
@@ -16,7 +16,8 @@
     },
     {
       "id": "gemini-3.1-flash-lite",
-      "label": "3.1 Flash Lite"
+      "label": "3.1 Flash Lite",
+      "shutdown": "2027-05-07"
     },
     {
       "id": "gemini-2.5-flash",
